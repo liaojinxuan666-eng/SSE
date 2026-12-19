@@ -7,6 +7,13 @@ import torch.nn.functional as F
 from torch.nn.utils.parametrizations import spectral_norm
 
 
+def compute_max_node_rel_res(h: torch.Tensor, h_next: torch.Tensor) -> torch.Tensor:
+    """节点级最大相对残差：防止空节点稀释关键节点的未收敛信号"""
+    node_diff = (h_next - h).norm(dim=-1)
+    node_denom = torch.maximum(h.norm(dim=-1), h_next.norm(dim=-1)).clamp(min=0.2)
+    return (node_diff / node_denom).max(dim=-1).values
+
+
 class ContractiveGraphCell(nn.Module):
     """输入自适应收缩图算子：alpha in [0.50, 0.98], gamma=0.95 => L <= 0.975 < 1"""
     def __init__(self, dim: int, gamma: float = 0.95):
@@ -15,6 +22,7 @@ class ContractiveGraphCell(nn.Module):
         self.w_h = spectral_norm(nn.Linear(dim, dim))
         self.w_x = nn.Linear(dim, dim)
         self.gate_x = nn.Linear(dim, dim)
+        nn.init.constant_(self.gate_x.bias, 1.0)  # 初始 alpha ~ 0.85，加速长链传播
 
     def forward(self, h: torch.Tensor, x: torch.Tensor, adj: torch.Tensor) -> torch.Tensor:
         alpha = 0.50 + 0.48 * torch.sigmoid(self.gate_x(x))
@@ -35,16 +43,18 @@ class ContractiveGraphCell(nn.Module):
         return (1.0 - alpha) * h + alpha * g
 
 
-class SelfSpeculativeGraphEquilibriumV3(nn.Module):
+class SelfSpeculativeGraphEquilibriumV35(nn.Module):
     def __init__(self, in_dim: int, hid_dim: int, out_dim: int):
         super().__init__()
         self.enc = nn.Linear(in_dim, hid_dim)
         self.cell = ContractiveGraphCell(hid_dim)
-        # 严格 1-hop 轻量自我预测器 (System 1)
+        # 严格 1-hop 自我预测器 (System 1)：无跨跳视野，仅靠 1 跳信息预测收敛态
         self.predictor = nn.Sequential(
-            nn.Linear(hid_dim * 2, hid_dim),
+            nn.Linear(hid_dim * 2, hid_dim * 2),
             nn.GELU(),
-            nn.Linear(hid_dim, hid_dim),
+            nn.Linear(hid_dim * 2, hid_dim * 2),
+            nn.GELU(),
+            nn.Linear(hid_dim * 2, hid_dim),
         )
         self.head = nn.Linear(hid_dim, out_dim)
 
@@ -59,6 +69,7 @@ class SelfSpeculativeGraphEquilibriumV3(nn.Module):
         max_steps: int = 16,
         tol: float = 2e-2,
         h_init: torch.Tensor | None = None,
+        early_stop: bool = True,
     ):
         B = x_enc.size(0)
         if h_init is not None:
@@ -71,16 +82,20 @@ class SelfSpeculativeGraphEquilibriumV3(nn.Module):
         first_rel_res = None
 
         for step_idx in range(max_steps):
-            if not active.any():
+            if early_stop and not active.any():
                 break
 
-            if not torch.is_grad_enabled():
+            if not early_stop:
+                h_next = self.cell(h, x_enc, adj)
+                if step_idx == 0:
+                    first_rel_res = compute_max_node_rel_res(h, h_next).detach()
+                h = h_next
+                steps_used += 1.0
+            elif not torch.is_grad_enabled():
                 idx = active.nonzero(as_tuple=True)[0]
                 h_sub = h[idx]
                 h_next_sub = self.cell(h_sub, x_enc[idx], adj[idx])
-                diff = (h_next_sub - h_sub).flatten(1).norm(dim=-1)
-                denom = h_sub.flatten(1).norm(dim=-1) + 1e-6
-                rel_res_sub = diff / denom
+                rel_res_sub = compute_max_node_rel_res(h_sub, h_next_sub)
                 if step_idx == 0:
                     first_rel_res = rel_res_sub.detach()
                 h[idx] = h_next_sub
@@ -88,9 +103,7 @@ class SelfSpeculativeGraphEquilibriumV3(nn.Module):
                 active[idx] = rel_res_sub >= tol
             else:
                 h_next = self.cell(h, x_enc, adj)
-                diff = (h_next - h).flatten(1).norm(dim=-1)
-                denom = h.flatten(1).norm(dim=-1) + 1e-6
-                rel_res = diff / denom
+                rel_res = compute_max_node_rel_res(h, h_next)
                 if step_idx == 0:
                     first_rel_res = rel_res.detach()
                 h = torch.where(active[:, None, None], h_next, h)
@@ -107,11 +120,12 @@ class SelfSpeculativeGraphEquilibriumV3(nn.Module):
         max_steps: int = 16,
         tol: float = 2e-2,
         use_speculation: bool = True,
+        early_stop: bool = True,
     ):
         x_enc = self.enc(x_raw)
         h_init = self.predict_init(x_enc, adj) if use_speculation else None
         h, steps_used, first_rel_res = self.run_loop(
-            x_enc, adj, max_steps=max_steps, tol=tol, h_init=h_init
+            x_enc, adj, max_steps=max_steps, tol=tol, h_init=h_init, early_stop=early_stop
         )
         h_start = h[torch.arange(x_raw.size(0), device=x_raw.device), start_idx]
         return self.head(h_start), steps_used, first_rel_res
@@ -163,16 +177,18 @@ def sync_device(device: torch.device):
 def run_seed(seed: int, device: torch.device, max_steps: int = 16, tol: float = 2e-2):
     torch.manual_seed(seed)
     N, V, H = 12, 8, 128
-    model = SelfSpeculativeGraphEquilibriumV3(in_dim=V + 2, hid_dim=H, out_dim=V).to(device)
+    model = SelfSpeculativeGraphEquilibriumV35(in_dim=V + 2, hid_dim=H, out_dim=V).to(device)
 
-    # Stage 1: 独立训练 System 2 (enc + cell + head)
+    # Stage 1: 关闭早停，跑满 14 步彻底练好 System 2
     sys2_params = list(model.enc.parameters()) + list(model.cell.parameters()) + list(model.head.parameters())
-    opt_s2 = torch.optim.AdamW(sys2_params, lr=2e-3)
-    sched_s2 = torch.optim.lr_scheduler.CosineAnnealingLR(opt_s2, T_max=700)
+    opt_s2 = torch.optim.AdamW(sys2_params, lr=2.5e-3)
+    sched_s2 = torch.optim.lr_scheduler.CosineAnnealingLR(opt_s2, T_max=1000)
 
-    for _ in range(700):
+    for _ in range(1000):
         x, adj, start_idx, y, _ = make_chain_batch(128, N, V, device)
-        pred, _, _ = model(x, adj, start_idx, max_steps=max_steps, tol=tol, use_speculation=False)
+        pred, _, _ = model(
+            x, adj, start_idx, max_steps=14, tol=tol, use_speculation=False, early_stop=False
+        )
         loss = F.mse_loss(pred, y)
         opt_s2.zero_grad()
         loss.backward()
@@ -180,7 +196,7 @@ def run_seed(seed: int, device: torch.device, max_steps: int = 16, tol: float = 
         opt_s2.step()
         sched_s2.step()
 
-    # Stage 2: 冻结 System 2，专训 System 1 (predictor) 逼近静止不动点与零残差
+    # Stage 2: 冻结 System 2，专训 System 1 预测器逼近精确不动点与零残差
     model.enc.eval()
     model.cell.eval()
     model.head.eval()
@@ -189,13 +205,15 @@ def run_seed(seed: int, device: torch.device, max_steps: int = 16, tol: float = 
 
     model.predictor.train()
     opt_s1 = torch.optim.AdamW(model.predictor.parameters(), lr=3e-3)
-    sched_s1 = torch.optim.lr_scheduler.CosineAnnealingLR(opt_s1, T_max=500)
+    sched_s1 = torch.optim.lr_scheduler.CosineAnnealingLR(opt_s1, T_max=1000)
 
-    for _ in range(500):
+    for _ in range(1000):
         x, adj, _, _, _ = make_chain_batch(128, N, V, device)
         with torch.no_grad():
             x_enc = model.enc(x)
-            h_star, _, _ = model.run_loop(x_enc, adj, max_steps=max_steps, tol=tol, h_init=None)
+            h_star, _, _ = model.run_loop(
+                x_enc, adj, max_steps=max_steps, tol=tol, h_init=None, early_stop=False
+            )
 
         h_pred = model.predict_init(x_enc, adj)
         h_chk = model.cell.forward_detached_params(h_pred, x_enc, adj)
@@ -205,18 +223,24 @@ def run_seed(seed: int, device: torch.device, max_steps: int = 16, tol: float = 
         opt_s1.step()
         sched_s1.step()
 
-    # 公平同台评估：完全相同的 System 2 权重，唯一变量为是否开启 System 1 自我预测
+    # 推理评估：开启节点级 max_node 早停，同台对比 Base vs SSE v3.5
     model.eval()
     with torch.no_grad():
         x_val, adj_val, start_val, y_val, is_hard = make_chain_batch(512, N, V, device)
         easy_mask, hard_mask = (is_hard == 0), (is_hard == 1)
 
         def bench(use_spec: bool):
-            out, steps, res1 = model(x_val, adj_val, start_val, max_steps=max_steps, tol=tol, use_speculation=use_spec)
+            out, steps, res1 = model(
+                x_val, adj_val, start_val, max_steps=max_steps, tol=tol,
+                use_speculation=use_spec, early_stop=True
+            )
             sync_device(device)
             t0 = time.perf_counter()
             for _ in range(20):
-                model(x_val, adj_val, start_val, max_steps=max_steps, tol=tol, use_speculation=use_spec)
+                model(
+                    x_val, adj_val, start_val, max_steps=max_steps, tol=tol,
+                    use_speculation=use_spec, early_stop=True
+                )
             sync_device(device)
             ms = (time.perf_counter() - t0) * 1000.0 / 20.0
             return {
@@ -243,7 +267,7 @@ if __name__ == "__main__":
     seeds = [42, 1024, 2026]
 
     lines = [
-        f"## SSE v3 Benchmark (Two-Stage Decoupled System 1 / System 2)",
+        f"## SSE v3.5 Benchmark (Max-Node Verification + Full-Depth Stage 1)",
         f"- **Host**: `{platform.platform()}` ({platform.machine()}) | **Device**: `{device}` | **PyTorch**: `{torch.__version__}`",
         f"- **Config**: `max_steps={max_steps}`, `tol={tol}`, `seeds={seeds}`",
         "",
@@ -259,7 +283,7 @@ if __name__ == "__main__":
             f"{b['easy_steps']:.2f} / {b['hard_steps']:.2f} | - | - | {b['ms']:.2f} | 1.00x |"
         )
         lines.append(
-            f"| {s} | **SSE v3** | **{e['mse_easy']:.5f} / {e['mse_hard']:.5f}** | "
+            f"| {s} | **SSE v3.5** | **{e['mse_easy']:.5f} / {e['mse_hard']:.5f}** | "
             f"**{e['easy_steps']:.2f} / {e['hard_steps']:.2f}** | "
             f"**{e['easy_1step']:.1f}% / {e['hard_1step']:.1f}%** | "
             f"**{e['easy_res1']:.4f} / {e['hard_res1']:.4f}** | **{e['ms']:.2f}** | **{speedup:.2f}x** |"
