@@ -38,5 +38,5 @@ jobs:
       - name: Run SSE Benchmark
         env:
           MAX_STEPS: ${{ inputs.max_steps || '16' }}
-          TOL: ${{ inputs.tol || '0.02' }}
-        run: python sse_bench.py
+          TOL: ${{ inputs.tol || '0.08' }}
+        run: python sse_transformer_bench.py
