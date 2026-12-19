@@ -1,0 +1,42 @@
+name: Test SSE Algorithm (macOS)
+
+on:
+  push:
+    paths:
+      - "sse_bench.py"
+      - ".github/workflows/test-sse.yml"
+  workflow_dispatch:
+    inputs:
+      max_steps:
+        description: "Max equilibrium steps"
+        default: "16"
+      tol:
+        description: "Relative residual tolerance"
+        default: "0.02"
+
+jobs:
+  benchmark:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/pip
+          key: ${{ runner.os }}-pip-torch-py311
+
+      - name: Install PyTorch
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch
+
+      - name: Run SSE Benchmark
+        env:
+          MAX_STEPS: ${{ inputs.max_steps || '16' }}
+          TOL: ${{ inputs.tol || '0.02' }}
+        run: python sse_bench.py
