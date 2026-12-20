@@ -64,13 +64,12 @@ def compute_max_token_rel_res(h: torch.Tensor, h_next: torch.Tensor) -> torch.Te
 class SSETransformer(nn.Module):
     def __init__(self, num_regs: int = 8, num_vals: int = 8, dim: int = 128, num_heads: int = 4):
         super().__init__()
-        # 置换不变的键值语句编码：彻底消除绝对位置 grokking 障碍
         self.lhs_emb = nn.Embedding(num_regs, dim)
         self.rhs_emb = nn.Embedding(num_regs + num_vals, dim)
         self.query_emb = nn.Embedding(num_regs, dim)
         self.block = ContractiveTransformerBlock(dim, num_heads)
 
-        # System 1: 严格 1 层非循环 Transformer 预测器（只有 1 跳注意力视野）
+        # System 1: 严格 1 层非循环 Transformer 预测器（仅 1 跳视野）
         self.pred_norm1 = RMSNorm(dim)
         self.pred_attn = FastSelfAttention(dim, num_heads)
         self.pred_norm2 = RMSNorm(dim)
@@ -82,9 +81,9 @@ class SSETransformer(nn.Module):
         self.head = nn.Linear(dim, num_vals)
 
     def encode(self, lhs: torch.Tensor, rhs: torch.Tensor, target_reg: torch.Tensor) -> torch.Tensor:
-        stmt_emb = self.lhs_emb(lhs) + self.rhs_emb(rhs)       # (B, 7, D)
+        stmt_emb = self.lhs_emb(lhs) + self.rhs_emb(rhs)       # (B, 8, D)
         q_emb = self.query_emb(target_reg).unsqueeze(1)        # (B, 1, D)
-        return torch.cat([stmt_emb, q_emb], dim=1)             # (B, 8, D)
+        return torch.cat([stmt_emb, q_emb], dim=1)             # (B, 9, D)
 
     def predict_init(self, x: torch.Tensor) -> torch.Tensor:
         h1 = x + self.pred_attn(self.pred_norm1(x))
@@ -158,37 +157,48 @@ class SSETransformer(nn.Module):
         return logits, steps_used, first_rel_res
 
 
-def make_register_batch(batch_size: int, device: torch.device):
+def make_symmetric_batch(batch_size: int, device: torch.device, all_hops: bool = False):
     """
-    7 条乱序 (LHS, RHS) 语句 + 1 个 QUERY token (seq_len=8):
-    主链 5 跳 (a0=vA, a1=a0, a2=a1, a3=a2, a4=a3) + 干扰链 (b0=vB, b1=b0, vB != vA)
+    完全对称双 4 跳链 (seq_len=9: 8 条乱序语句 + 1 个 QUERY):
+    链 A: a0=vA, a1=a0, a2=a1, a3=a2
+    链 B: b0=vB, b1=b0, b2=b1, b3=b2 (vB != vA)
+    - all_hops=True (训练): 均匀采样 1/2/3/4 跳，打通阶梯自举梯度
+    - all_hops=False (评估): 一半 1 跳 Easy，一半 4 跳 Hard
     """
-    half = batch_size // 2
     perm = torch.argsort(torch.rand(batch_size, 8, device=device), dim=-1)
     vA = torch.randint(0, 8, (batch_size,), device=device)
     vB = (vA + torch.randint(1, 8, (batch_size,), device=device)) % 8
 
     lhs = torch.stack([
-        perm[:, 0], perm[:, 1], perm[:, 2], perm[:, 3], perm[:, 4], perm[:, 5], perm[:, 6]
+        perm[:, 0], perm[:, 1], perm[:, 2], perm[:, 3],
+        perm[:, 4], perm[:, 5], perm[:, 6], perm[:, 7],
     ], dim=1)
     rhs = torch.stack([
-        8 + vA, perm[:, 0], perm[:, 1], perm[:, 2], perm[:, 3], 8 + vB, perm[:, 5]
+        8 + vA, perm[:, 0], perm[:, 1], perm[:, 2],
+        8 + vB, perm[:, 4], perm[:, 5], perm[:, 6],
     ], dim=1)
 
-    order = torch.argsort(torch.rand(batch_size, 7, device=device), dim=-1)
+    order = torch.argsort(torch.rand(batch_size, 8, device=device), dim=-1)
     lhs = lhs.gather(1, order)
     rhs = rhs.gather(1, order)
 
-    pick_b = torch.randint(0, 2, (half,), device=device)
-    easy_reg = torch.where(pick_b == 0, perm[:half, 0], perm[:half, 5])
-    easy_lbl = torch.where(pick_b == 0, vA[:half], vB[:half])
+    b_idx = torch.arange(batch_size, device=device)
+    chain_b = torch.randint(0, 2, (batch_size,), device=device)  # 0=链A, 1=链B
 
-    hard_reg = perm[half:, 4]
-    hard_lbl = vA[half:]
+    if all_hops:
+        hop = torch.randint(0, 4, (batch_size,), device=device)  # 0..3 => 1..4 跳
+        is_hard = (hop == 3).float()
+    else:
+        half = batch_size // 2
+        hop = torch.cat([
+            torch.zeros(half, dtype=torch.long, device=device),
+            torch.full((batch_size - half,), 3, dtype=torch.long, device=device),
+        ])
+        is_hard = (hop == 3).float()
 
-    target_reg = torch.cat([easy_reg, hard_reg], dim=0)
-    labels = torch.cat([easy_lbl, hard_lbl], dim=0)
-    is_hard = torch.cat([torch.zeros(half, device=device), torch.ones(batch_size - half, device=device)], dim=0)
+    reg_pos = chain_b * 4 + hop
+    target_reg = perm[b_idx, reg_pos]
+    labels = torch.where(chain_b == 0, vA, vB)
     return lhs, rhs, target_reg, labels, is_hard
 
 
@@ -215,13 +225,13 @@ def run_seed(seed: int, device: torch.device, max_steps: int = 12, tol: float = 
         + list(model.pred_ffn.parameters())
     )
 
-    # Stage 1: 关闭早停，固定 9 步练透 System 2 符号链推理
+    # Stage 1: 全深度阶梯训练 (1/2/3/4 跳)，固定 8 步练透 System 2
     opt_s2 = torch.optim.AdamW(sys2_params, lr=2.5e-3, weight_decay=1e-2)
-    sched_s2 = torch.optim.lr_scheduler.CosineAnnealingLR(opt_s2, T_max=1500)
+    sched_s2 = torch.optim.lr_scheduler.CosineAnnealingLR(opt_s2, T_max=2000)
 
-    for _ in range(1500):
-        lhs, rhs, target_reg, labels, _ = make_register_batch(128, device)
-        logits, _, _ = model(lhs, rhs, target_reg, max_steps=9, tol=tol, use_speculation=False, early_stop=False)
+    for _ in range(2000):
+        lhs, rhs, target_reg, labels, _ = make_symmetric_batch(128, device, all_hops=True)
+        logits, _, _ = model(lhs, rhs, target_reg, max_steps=8, tol=tol, use_speculation=False, early_stop=False)
         loss = F.cross_entropy(logits, labels)
         opt_s2.zero_grad()
         loss.backward()
@@ -240,7 +250,7 @@ def run_seed(seed: int, device: torch.device, max_steps: int = 12, tol: float = 
     sched_s1 = torch.optim.lr_scheduler.CosineAnnealingLR(opt_s1, T_max=1000)
 
     for _ in range(1000):
-        lhs, rhs, target_reg, _, _ = make_register_batch(128, device)
+        lhs, rhs, target_reg, _, _ = make_symmetric_batch(128, device, all_hops=False)
         with torch.no_grad():
             x = model.encode(lhs, rhs, target_reg)
             h_star, _, _ = model.run_loop(x, max_steps=max_steps, tol=tol, h_init=None, early_stop=False)
@@ -253,10 +263,10 @@ def run_seed(seed: int, device: torch.device, max_steps: int = 12, tol: float = 
         opt_s1.step()
         sched_s1.step()
 
-    # 公平评估
+    # 公平评估: 1 跳 Easy vs 4 跳 Hard
     model.eval()
     with torch.no_grad():
-        lhs_v, rhs_v, tgt_v, lbl_v, is_hard = make_register_batch(512, device)
+        lhs_v, rhs_v, tgt_v, lbl_v, is_hard = make_symmetric_batch(512, device, all_hops=False)
         easy_mask, hard_mask = (is_hard == 0), (is_hard == 1)
 
         def bench(use_spec: bool):
@@ -292,7 +302,7 @@ if __name__ == "__main__":
     seeds = [42, 1024]
 
     lines = [
-        f"## SSE-Transformer v2 Benchmark (Packed KV Statements: 1-Hop vs 5-Hop)",
+        f"## SSE-Transformer v3 Benchmark (Symmetric 1-Hop vs 4-Hop + Curriculum)",
         f"- **Host**: `{platform.platform()}` ({platform.machine()}) | **Device**: `{device}` | **PyTorch**: `{torch.__version__}`",
         f"- **Config**: `max_steps={max_steps}`, `tol={tol}`, `seeds={seeds}`",
         "",
